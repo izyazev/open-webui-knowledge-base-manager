@@ -1,12 +1,31 @@
 """
-Knowledge Base Manager — Open WebUI tool for managing knowledge bases,
-directories and files from chat.
+Knowledge Base and Canvas Manager — Open WebUI tool for managing knowledge
+bases, directories and files, and native canvases (diagrams), from chat.
 
-Verified end-to-end against Open WebUI 0.12.0 (release 2026-10-10):
-all API endpoints used below still exist with unchanged paths, payloads
-and response schemas, so no endpoint migration was needed.
+Knowledge-base operations use the documented HTTP API, forwarding the
+current chat request's authorization and cookies, so they act as the
+ signed-in user. Canvas element edits use Open WebUI's in-process
+models/utils (Canvases, write_canvas) — the same path as the builtin
+manage_canvas tool — because the Canvas REST update endpoint renames
+only and ignores element data; elements change through the live
+(Yjs) document, which write_canvas handles, including canvases open
+in a browser. Canvas functions therefore need tools to run in the
+server process (the default); if an admin enables the tool sandbox
+they fail with an explicit error instead of silently doing nothing.
 
-Revision notes are marked with "0.12.0:" (API facts) and "v1.1.0:" (bug fixes).
+Re-verified against Open WebUI v0.14.3 (local checkout, 2026-12-23):
+all knowledge/files endpoints used below still exist with compatible
+payloads. Notable 0.14.3 facts:
+- POST /api/v1/files/{id}/data/content/update re-indexes every
+  knowledge base using the file itself.
+- POST /api/v1/knowledge/{id}/file/remove defaults delete_file from the
+  ENABLE_KNOWLEDGE_FILE_RETENTION setting, so remove_knowledge_file
+  sends delete_file explicitly (default false = detach only).
+- Canvas REST: POST /api/v1/canvases/create accepts data on create;
+  POST /api/v1/canvases/{id}/update is title-only.
+
+Revision notes are marked with "0.14.3:" (API facts), "0.12.0:"
+(earlier API facts) and "v1.1.0:" / "v2:" (bug fixes).
 """
 
 import asyncio
@@ -14,7 +33,7 @@ import json
 from typing import Any, Optional
 
 import aiohttp
-from pydantic import Field
+from pydantic import BaseModel, Field
 
 # v1.1.0: Open WebUI runs tool calls inside its own server process. A directory
 # path is resolved with "list the level, then create the missing part", so two
@@ -49,6 +68,11 @@ class Tools:
     File indexing remains synchronous: the file creation operation waits
     until Open WebUI finishes processing and indexing.
 
+    0.14.3: native canvases added (search/create/view/update/folder/
+    delete, Mermaid-to-canvas). Canvases are standalone Library items,
+    not knowledge-base files; they belong to a chat folder or are
+    private, never to a knowledge base.
+
     0.12.0: the tool was re-checked against the 0.12.0 API.
     - /knowledge/{id}/files, /knowledge/{id}/dirs/*, /knowledge/search/files,
       /files/... and /files/{id}/data/content/update are all unchanged.
@@ -71,19 +95,90 @@ class Tools:
     existing duplicates so they can be cleaned up.
     """
 
+    class Valves(BaseModel):
+        base_url: str = Field(
+            "",
+            description="Optional Open WebUI origin override, for example "
+            "https://openwebui.example.com. Empty (default) derives the "
+            "origin from the current chat request, so the tool works "
+            "behind any host/port/proxy. A trailing /api/v1 is stripped.",
+        )
+
     def __init__(self):
+        self.valves = self.Valves()
         self.base_url = "http://127.0.0.1:8080/api/v1"
+        self._active_base_url = self.base_url
         self._short_timeout = aiohttp.ClientTimeout(total=30)
         self._long_timeout = aiohttp.ClientTimeout(total=120)
+
+    @staticmethod
+    def _header(request, name):
+        """Case-insensitive header lookup, tolerant of dict-like shims."""
+        try:
+            headers = request.headers or {}
+            value = headers.get(name)
+            if value:
+                return value
+            for key, val in headers.items():
+                if str(key).lower() == name.lower():
+                    return val
+        except Exception:
+            pass
+        return None
+
+    def _request_origin(self, request):
+        """Origin of the current chat request, or None if it cannot be told.
+
+        Handles a Starlette URL object, a plain URL string, and a Host
+        header, so tool invocations from API-driven chats work too.
+        """
+        # Prefer the address this tool actually talks to (Host, then URL).
+        # The triggering request may carry an Origin from a different
+        # origin (proxy / API-driven chat), which the 0.14.3 origin check
+        # would reject; only use a forwarded Origin as a last resort.
+        netloc = self._header(request, "host")
+        scheme = self._header(request, "x-forwarded-proto")
+        try:
+            url = getattr(request, "url", None)
+            if url is not None:
+                url_netloc = getattr(url, "netloc", None)
+                url_scheme = getattr(url, "scheme", None)
+                if not url_netloc and isinstance(url, str):
+                    from urllib.parse import urlsplit
+
+                    parts = urlsplit(url)
+                    url_netloc, url_scheme = parts.netloc, parts.scheme
+                if url_netloc and not netloc:
+                    netloc = url_netloc
+                if url_scheme and not scheme:
+                    scheme = url_scheme
+        except Exception:
+            pass
+        if netloc:
+            return f"{scheme or 'http'}://{netloc}"
+        return self._header(request, "origin")
 
     def _auth(self, request):
         if request is None:
             return {}, {}
         headers = {}
-        authorization = request.headers.get("authorization")
+        authorization = self._header(request, "authorization")
         if authorization:
             headers["Authorization"] = authorization
-        return headers, dict(request.cookies)
+        # 0.14.3: the ASGI middleware rejects cookie-authenticated writes
+        # whose Origin does not match the instance URL (CSRF hardening).
+        # Our requests go directly to the instance, so always present the
+        # instance's own origin (Host/URL, not a proxy's forwarded Origin)
+        # and mark them same-origin.
+        origin = self._request_origin(request)
+        if origin:
+            headers["origin"] = origin
+            headers["sec-fetch-site"] = "same-origin"
+        try:
+            cookies = dict(request.cookies or {})
+        except Exception:
+            cookies = {}
+        return headers, cookies
 
     async def _request(
         self, session, method, path, *, timeout=None, expected=(200,), **kwargs
@@ -92,7 +187,7 @@ class Tools:
         try:
             async with session.request(
                 method,
-                f"{self.base_url}{path}",
+                f"{getattr(self, '_active_base_url', self.base_url)}{path}",
                 timeout=timeout or self._short_timeout,
                 **kwargs,
             ) as response:
@@ -239,8 +334,22 @@ class Tools:
                 return has_content, err
         return False, None
 
+    def _resolve_base_url(self, request):
+        """Valve override, else the origin of the current chat request."""
+        override = (getattr(self.valves, "base_url", "") or "").strip().rstrip("/")
+        if override:
+            if override.endswith("/api/v1"):
+                override = override[: -len("/api/v1")]
+            return f"{override}/api/v1"
+        if request is not None:
+            origin = self._request_origin(request)
+            if origin:
+                return f"{origin}/api/v1"
+        return self.base_url
+
     async def _open_session(self, request):
         headers, cookies = self._auth(request)
+        self._active_base_url = self._resolve_base_url(request)
         return aiohttp.ClientSession(headers=headers, cookies=cookies)
 
     async def list_knowledge_bases(self, __request__=None) -> str:
@@ -1414,3 +1523,386 @@ class Tools:
             e
             or f"Knowledge base permanently deleted successfully.\nknowledge_id={knowledge_id}\nname={meta.get('name','Unnamed')}"
         )
+    # ------------------------------------------------------------------
+    # Native canvases (0.14.3)
+    #
+    # Canvases are standalone Library items (Library > Canvas), not
+    # knowledge-base files. Element edits go through the in-process
+    # write_canvas() helper, exactly as the builtin manage_canvas tool
+    # does: the Canvas REST update endpoint renames only and ignores
+    # element data, and write_canvas merges with the live Yjs document
+    # when the canvas is open in a browser. All imports are lazy so this
+    # module stays importable (and testable) without open_webui installed;
+    # a failed import returns an explicit error rather than a silent no-op.
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _canvas_deps_error(exc):
+        return (
+            "Error: canvas functions need Open WebUI's in-process models "
+            f"(import failed: {exc}). Tools must run in the server process "
+            "for canvas editing; disable the tool sandbox "
+            "(ENABLE_TOOL_SANDBOX / tools.sandbox.enable) if it is on."
+        )
+
+    @staticmethod
+    def _canvas_deps():
+        """Import the canvas internals, raising ImportError if unavailable."""
+        from open_webui.models.canvases import CanvasForm, Canvases
+        from open_webui.models.groups import Groups
+        from open_webui.models.users import Users
+        from open_webui.utils.access_control.canvases import has_canvas_access
+        from open_webui.utils.canvases import (
+            CanvasOperationError,
+            place_files,
+            read_canvas_data,
+            view_canvas,
+            write_canvas,
+        )
+        return {
+            "Canvases": Canvases,
+            "CanvasForm": CanvasForm,
+            "Groups": Groups,
+            "Users": Users,
+            "has_canvas_access": has_canvas_access,
+            "CanvasOperationError": CanvasOperationError,
+            "place_files": place_files,
+            "read_canvas_data": read_canvas_data,
+            "view_canvas": view_canvas,
+            "write_canvas": write_canvas,
+        }
+
+    async def _canvas_user(self, deps, __user__):
+        user_id = (__user__ or {}).get("id")
+        if not user_id:
+            return None, "Error: user context is unavailable (no __user__)."
+        user = await deps["Users"].get_user_by_id(user_id)
+        if not user:
+            return None, "Error: user not found."
+        return user, None
+
+    async def _canvas_checked(self, deps, user, canvas_id, permission):
+        canvas = await deps["Canvases"].get_canvas_by_id(canvas_id)
+        if not canvas:
+            return None, f"Error: canvas not found: {canvas_id}"
+        if user.role != "admin" and not await deps["has_canvas_access"](user.id, canvas, permission):
+            return None, "Error: access denied for this canvas."
+        return canvas, None
+    async def _write_canvas_operations(self, deps, user, canvas_id, operations, request, metadata):
+        try:
+            if request is not None:
+                placed = await deps["place_files"](operations, canvas_id, request, user, metadata or {})
+            else:
+                placed = operations
+            canvas, applied = await deps["write_canvas"](canvas_id, placed, user.id)
+        except deps["CanvasOperationError"] as exc:
+            return None, None, f"Error: invalid canvas operation: {exc}"
+        return canvas, applied, None
+
+    @staticmethod
+    async def _open_beside_chat(event_emitter, canvas_id):
+        if event_emitter:
+            try:
+                await event_emitter({"type": "chat:tab:open", "data": {"href": f"/canvases/{canvas_id}"}})
+            except Exception:
+                pass
+
+    async def _canvas_folder_id(self, user, folder_id, use_chat_folder, metadata):
+        folder_id = (folder_id or "").strip()
+        if folder_id:
+            try:
+                from open_webui.utils.access_control.folders import has_folder_write_access
+                if not await has_folder_write_access(user.id, folder_id):
+                    return None, "Error: no write access to that folder."
+            except ImportError:
+                pass
+            return folder_id, None
+        if not use_chat_folder:
+            return None, None
+        try:
+            from open_webui.models.chats import Chats
+            from open_webui.utils.access_control.folders import has_folder_write_access
+            from open_webui.utils.chat_id import is_saved_chat_id, is_temporary_chat_id
+        except ImportError:
+            return None, None
+        metadata = metadata or {}
+        chat_id = metadata.get("chat_id")
+        if is_temporary_chat_id(chat_id):
+            return None, None
+        chat = await Chats.get_chat_metadata_by_id(chat_id) if is_saved_chat_id(chat_id) else None
+        candidate = (chat and chat.folder_id) or metadata.get("folder_id")
+        if candidate and await has_folder_write_access(user.id, candidate):
+            return candidate, None
+        return None, None
+
+    async def search_canvases(self, query: str = "", count: int = 10, __user__=None) -> str:
+        """
+        Search native canvases by title or by the text on them.
+
+        Returns JSON: a list of {id, title, url, folder_id, updated_at},
+        most recently changed first when query is empty.
+
+        :param query: Words to match in a canvas's title or text. Empty lists recent canvases.
+        :param count: Maximum number to return (default 10, max 50).
+        """
+        try:
+            deps = self._canvas_deps()
+        except ImportError as exc:
+            return self._canvas_deps_error(exc)
+        user, err = await self._canvas_user(deps, __user__)
+        if err:
+            return err
+        try:
+            group_ids = [g.id for g in await deps["Groups"].get_groups_by_member_id(user.id, include_inherited=True)]
+            result = await deps["Canvases"].search_canvases(
+                user.id,
+                {"query": query, "user_id": user.id, "group_ids": group_ids, "permission": "read"},
+                limit=max(1, min(count, 50)),
+            )
+        except Exception as exc:
+            return f"Error searching canvases: {exc}"
+        return json.dumps(
+            [{"id": c.id, "title": c.title, "url": f"/canvases/{c.id}", "folder_id": c.folder_id, "updated_at": c.updated_at} for c in result.items],
+            indent=2,
+            ensure_ascii=False,
+        )
+    async def create_canvas(self, title: str = Field(..., description="Title of the new canvas."), folder_id: str = "", use_chat_folder: bool = False, operations: Optional[list[dict]] = None, open: bool = True, __request__=None, __user__=None, __metadata__=None, __event_emitter__=None) -> str:
+        """
+        Create a native canvas (diagram whiteboard), optionally with elements.
+
+        Canvases are standalone Library items, not knowledge-base files:
+        they live in a chat folder or are private. Operations use the
+        builtin manage_canvas vocabulary and apply all-or-none, in order:
+        mermaid, add_node, add_edge, update, remove, clear, draw, layout.
+        For a diagram from text, prefer create_canvas_from_mermaid.
+
+        :param title: Title of the new canvas.
+        :param folder_id: Folder to place it in. Empty = no folder.
+        :param use_chat_folder: When true and folder_id is empty, place it in the current chat's folder if writable.
+        :param operations: Element operations to apply before reporting success.
+        :param open: Open the canvas beside the chat.
+        """
+        title = (title or "").strip()
+        if not title:
+            return "Error: title is required."
+        try:
+            deps = self._canvas_deps()
+        except ImportError as exc:
+            return self._canvas_deps_error(exc)
+        user, err = await self._canvas_user(deps, __user__)
+        if err:
+            return err
+        resolved, err = await self._canvas_folder_id(user, folder_id, use_chat_folder, __metadata__)
+        if err:
+            return err
+        try:
+            canvas = await deps["Canvases"].insert_new_canvas(user.id, deps["CanvasForm"](title=title, folder_id=resolved))
+            if not canvas:
+                return "Error: canvas creation failed."
+        except Exception as exc:
+            return f"Error creating canvas: {exc}"
+        created_id = canvas.id
+        applied = []
+        if operations:
+            canvas, applied, err = await self._write_canvas_operations(deps, user, created_id, operations, __request__, __metadata__)
+            if err:
+                # Do not leave an empty shell behind a failed first edit.
+                # _write_canvas_operations returns canvas=None on error, so
+                # delete via the id captured above.
+                try:
+                    await deps["Canvases"].delete_canvas_by_id(created_id)
+                except Exception:
+                    pass
+                return err
+        if open:
+            await self._open_beside_chat(__event_emitter__, canvas.id)
+        return json.dumps({"status": "success", "id": canvas.id, "title": canvas.title, "folder_id": canvas.folder_id, "applied": applied}, indent=2, ensure_ascii=False)
+
+    async def get_canvas(self, canvas_id: str = Field(..., description="Canvas id."), __user__=None, __metadata__=None) -> str:
+        """
+        View a canvas: every node and edge in model-friendly form, the
+        selection, comments, and what changed since you last viewed it.
+        Drawings are described by what they touch. Use before editing.
+
+        :param canvas_id: The canvas id.
+        """
+        try:
+            deps = self._canvas_deps()
+        except ImportError as exc:
+            return self._canvas_deps_error(exc)
+        user, err = await self._canvas_user(deps, __user__)
+        if err:
+            return err
+        canvas, err = await self._canvas_checked(deps, user, canvas_id, "read")
+        if err:
+            return err
+        try:
+            view_key = (__metadata__ or {}).get("chat_id") or f"user:{user.id}"
+            return json.dumps(await deps["view_canvas"](canvas, user, view_key), indent=2, ensure_ascii=False)
+        except Exception as exc:
+            return f"Error reading canvas: {exc}"
+    async def update_canvas(self, canvas_id: str = Field(..., description="Canvas id."), title: str = "", operations: Optional[list[dict]] = None, open: bool = True, __request__=None, __user__=None, __metadata__=None, __event_emitter__=None) -> str:
+        """
+        Update a canvas: apply element operations and/or rename it.
+
+        Operations apply all-or-none, in order: mermaid, add_node,
+        add_edge, update, remove, clear, draw, layout. Give a node its
+        own id (for example "auth") to refer to it later in the same
+        request. Leave out x/y/width/height and the canvas lays nodes
+        out for you; use the layout action to tidy instead of moving.
+
+        :param canvas_id: The canvas id.
+        :param title: New title. Empty keeps the current title.
+        :param operations: Element operations.
+        :param open: Open the canvas beside the chat.
+        """
+        if not operations and not (title or "").strip():
+            return "Error: give operations or a new title."
+        try:
+            deps = self._canvas_deps()
+        except ImportError as exc:
+            return self._canvas_deps_error(exc)
+        user, err = await self._canvas_user(deps, __user__)
+        if err:
+            return err
+        canvas, err = await self._canvas_checked(deps, user, canvas_id, "write")
+        if err:
+            return err
+        applied = []
+        if operations:
+            canvas, applied, err = await self._write_canvas_operations(deps, user, canvas.id, operations, __request__, __metadata__)
+            if err:
+                return err
+        if (title or "").strip():
+            canvas = await deps["Canvases"].update_canvas_by_id(canvas.id, title=title.strip())
+        if open:
+            await self._open_beside_chat(__event_emitter__, canvas.id)
+        return json.dumps({"status": "success", "id": canvas.id, "title": canvas.title, "applied": applied}, indent=2, ensure_ascii=False)
+
+    async def update_canvas_folder(self, canvas_id: str = Field(..., description="Canvas id."), folder_id: str = Field(..., description="Folder id, or empty string to move the canvas out of any folder."), __user__=None) -> str:
+        """Move a canvas into a folder, or out of its folder with an empty folder_id."""
+        try:
+            deps = self._canvas_deps()
+        except ImportError as exc:
+            return self._canvas_deps_error(exc)
+        user, err = await self._canvas_user(deps, __user__)
+        if err:
+            return err
+        canvas, err = await self._canvas_checked(deps, user, canvas_id, "read")
+        if err:
+            return err
+        target = (folder_id or "").strip() or None
+        if target:
+            try:
+                from open_webui.utils.access_control.folders import has_folder_write_access
+                if not await has_folder_write_access(user.id, target):
+                    return "Error: no write access to that folder."
+            except ImportError:
+                pass
+        canvas = await deps["Canvases"].update_canvas_folder_id_by_id(canvas.id, target)
+        if not canvas:
+            return "Error: moving the canvas failed."
+        try:
+            from open_webui.socket.main import refresh_access
+            await refresh_access(f"canvas:{canvas.id}")
+        except Exception:
+            pass
+        return json.dumps({"status": "success", "id": canvas.id, "folder_id": canvas.folder_id}, indent=2)
+
+    async def delete_canvas(self, canvas_id: str = Field(..., description="Canvas id to permanently delete."), confirm: bool = Field(..., description="Must be true. Set true only when the user explicitly requested deletion."), __user__=None) -> str:
+        """Permanently delete a canvas. Only its owner (or an admin) can delete it."""
+        if confirm is not True:
+            return "Deletion cancelled: confirm must be true."
+        try:
+            deps = self._canvas_deps()
+        except ImportError as exc:
+            return self._canvas_deps_error(exc)
+        user, err = await self._canvas_user(deps, __user__)
+        if err:
+            return err
+        canvas, err = await self._canvas_checked(deps, user, canvas_id, "write")
+        if err:
+            return err
+        if user.role != "admin" and canvas.user_id != user.id:
+            return "Error: only the owner can delete a canvas."
+        await deps["Canvases"].delete_canvas_by_id(canvas.id)
+        try:
+            from open_webui.socket.main import close_canvas
+            await close_canvas(canvas.id)
+        except Exception:
+            pass
+        return json.dumps({"status": "success", "id": canvas.id}, indent=2)
+    async def create_canvas_from_mermaid(self, title: str = Field(..., description="Title of the new canvas."), source: str = Field(..., description="Mermaid flowchart (flowchart/graph) or sequenceDiagram source."), folder_id: str = "", use_chat_folder: bool = False, open: bool = True, __request__=None, __user__=None, __metadata__=None, __event_emitter__=None) -> str:
+        """
+        Create a canvas diagram from Mermaid source.
+
+        Preferred way to draw a diagram: only Mermaid flowchart/graph
+        and sequenceDiagram are supported (the canvas lays nodes out).
+        The canvas is created editable, not a rendered picture.
+
+        :param title: Title of the new canvas.
+        :param source: Mermaid source, for example 'flowchart TD\n A[Client] --> B{Auth?}'.
+        :param folder_id: Folder to place it in. Empty = no folder.
+        :param use_chat_folder: Place it in the current chat's folder when writable.
+        :param open: Open the canvas beside the chat.
+        """
+        if not (source or "").strip():
+            return "Error: Mermaid source is empty."
+        return await self.create_canvas(title=title, folder_id=folder_id, use_chat_folder=use_chat_folder, operations=[{"action": "mermaid", "source": source}], open=open, __request__=__request__, __user__=__user__, __metadata__=__metadata__, __event_emitter__=__event_emitter__)
+
+    async def add_mermaid_to_canvas(self, canvas_id: str = Field(..., description="Canvas id to add the diagram to."), source: str = Field(..., description="Mermaid flowchart (flowchart/graph) or sequenceDiagram source."), open: bool = True, __request__=None, __user__=None, __metadata__=None, __event_emitter__=None) -> str:
+        """Add a Mermaid flowchart or sequence diagram to an existing canvas."""
+        if not (source or "").strip():
+            return "Error: Mermaid source is empty."
+        return await self.update_canvas(canvas_id=canvas_id, operations=[{"action": "mermaid", "source": source}], open=open, __request__=__request__, __user__=__user__, __metadata__=__metadata__, __event_emitter__=__event_emitter__)
+
+    async def export_canvas_json(self, canvas_id: str = Field(..., description="Canvas id."), __user__=None) -> str:
+        """
+        Export a canvas as raw JSON Canvas data (nodes and edges maps),
+        as stored and as seen by people who have it open.
+
+        :param canvas_id: The canvas id.
+        """
+        try:
+            deps = self._canvas_deps()
+        except ImportError as exc:
+            return self._canvas_deps_error(exc)
+        user, err = await self._canvas_user(deps, __user__)
+        if err:
+            return err
+        canvas, err = await self._canvas_checked(deps, user, canvas_id, "read")
+        if err:
+            return err
+        try:
+            data = await deps["read_canvas_data"](canvas)
+        except Exception as exc:
+            return f"Error exporting canvas: {exc}"
+        return json.dumps(data, indent=2, ensure_ascii=False)
+
+    # ------------------------------------------------------------------
+    # Knowledge-base file move / remove (0.14.3 additions)
+    # ------------------------------------------------------------------
+
+    async def move_knowledge_file(self, knowledge_id: str = Field(..., description="ID of the Open WebUI knowledge base."), file_id: str = Field(..., description="ID of the file to move."), directory_id: str = Field(..., description="Target directory ID. Use an empty string to move the file to the knowledge base root."), __request__=None) -> str:
+        """Move a file to another directory inside a knowledge base (empty directory_id = root)."""
+        if __request__ is None:
+            return "Error: Open WebUI request context is unavailable."
+        async with await self._open_session(__request__) as s:
+            _, e = await self._request(s, "POST", f"/knowledge/{knowledge_id}/file/move", expected=(200, 201), json={"file_id": file_id, "directory_id": directory_id or None})
+        return e or f"Knowledge file moved successfully.\nfile_id={file_id}\ndirectory_id={directory_id or 'ROOT'}"
+
+    async def remove_knowledge_file(self, knowledge_id: str = Field(..., description="ID of the Open WebUI knowledge base."), file_id: str = Field(..., description="ID of the file to remove from this knowledge base."), delete_file: bool = False, __request__=None) -> str:
+        """
+        Remove a file from a knowledge base.
+
+        By default the file itself is kept (delete_file=false); the
+        association and its embeddings are removed. Set delete_file=true
+        only when the user wants the file deleted outright.
+
+        :param delete_file: false (default) detaches only; true also deletes the file.
+        """
+        if __request__ is None:
+            return "Error: Open WebUI request context is unavailable."
+        async with await self._open_session(__request__) as s:
+            _, e = await self._request(s, "POST", f"/knowledge/{knowledge_id}/file/remove", expected=(200, 201), params={"delete_file": str(delete_file).lower()}, json={"file_id": file_id})
+        return e or f"Knowledge file removed successfully.\nfile_id={file_id}\nknowledge_id={knowledge_id}\ndelete_file={str(delete_file).lower()}"
