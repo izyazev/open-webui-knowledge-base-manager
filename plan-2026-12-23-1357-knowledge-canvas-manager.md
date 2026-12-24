@@ -1,6 +1,6 @@
 # Plan — Knowledge Base + Canvas Manager, Open WebUI 0.14.3
 
-Created: 2026-12-23 13:57. Last updated: 2026-12-23 18:23 (steps 3-6 done: KB write + `update_canvas` live tests passed, cleanup and docs complete; step 7 commit next).
+Created: 2026-12-23 13:57. Last updated: 2026-12-23 18:42 (Tether UI full test also passed 37/37; see step 8).
 
 ## Goal
 
@@ -68,7 +68,8 @@ Verified facts that constrain the diagnosis:
 4. [x] **`update_canvas` with dict `operations` PASSED** (same chat): `add_node` operation applied, `test-node` confirmed via `get_canvas`, test canvas deleted.
 5. [x] **Cleanup done**: throwaway KB deleted in step 3 (verified 404), `debug_request_context` deleted (verified 404), Homelab / Vehicles / Prohaska Pets confirmed present and untouched.
 6. [x] **Docs updated**: 0.14.3 CSRF/origin finding, Starlette-ruled-out diagnosis, and final live-test results recorded in README + `ASSESSMENT-0.14.3.md`; final `uv run pytest` — **33 passed**.
-7. **Commit** the working tree (currently all uncommitted vs HEAD `b6c712a` / tag v1.1.0: modified `README.md`, `knowledge_base_manager.py`; new `ASSESSMENT-0.14.3.md`, `conftest.py`, this plan file, `pyproject.toml`, `tests/`, `uv.lock`).
+7. [x] **Commit** the working tree — `11f0871` (12 files), working tree clean.
+8. [x] **Tether UI full test PASSED** (chat `615f389a-c61a-4e31-b773-de1167295bce`, 2026-12-23): 27 KB steps (nested paths, upsert, moves/renames, content search, `confirm=false` refusal, `delete_file` true/false, directory deletes, base delete) + 10 canvas steps (Mermaid flowchart + sequence, dict `add_node`, export, search, rename, delete) — **37/37 passed, no 403s**, throwaway KB `79740a10-…` and canvas `f0b1d7fd-…` cleaned up, original 3 KBs untouched.
 
 ## Verified facts (from earlier audit)
 - open-webui: v0.14.3-1-g8f8ff29b4. Canvas REST: /api/v1/canvases/{search,owners,create,get,refs,update(title only),folder,access/update,delete}. CanvasForm accepts data on create; router update ignores data (elements change through live document).
