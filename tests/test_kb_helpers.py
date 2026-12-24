@@ -173,34 +173,34 @@ def test_move_and_remove_payloads():
 @pytest.mark.parametrize("with_forwarded_origin", [True, False])
 def test_ground_truth_browser_request_shape(with_forwarded_origin):
     # Mirrors the live echo_request ground truth (2026-12-23, browser chat
-    # e24bd642): a Starlette Request to https://pandora.prohaska.dev/
+    # e24bd642): a Starlette Request to https://example.dev/
     # /api/chat/completions behind a proxy, token-cookie auth only (no
     # Authorization header). The JWT value is not recorded; a dummy is used.
     class BrowserReq:
-        url = SimpleNamespace(scheme='https', netloc='pandora.prohaska.dev')
+        url = SimpleNamespace(scheme='https', netloc='example.dev')
         cookies = {'token': 'test-token'}
 
         def __init__(self, forwarded_origin):
             # Fresh dict per instance: a class attribute would leak the
             # Origin set by the parametrized True case into the False case.
             self.headers = {
-                'host': 'pandora.prohaska.dev',
+                'host': 'example.dev',
                 'x-forwarded-proto': 'https',
-                'x-forwarded-host': 'pandora.prohaska.dev',
+                'x-forwarded-host': 'example.dev',
                 'x-forwarded-port': '443',
                 'sec-fetch-site': 'same-origin',
                 'sec-fetch-mode': 'cors',
-                'referer': 'https://pandora.prohaska.dev/',
+                'referer': 'https://example.dev/',
             }
             if forwarded_origin:
-                self.headers['origin'] = 'https://pandora.prohaska.dev'
+                self.headers['origin'] = 'https://example.dev'
 
     req = BrowserReq(with_forwarded_origin)
     tool = Tools()
-    assert tool._request_origin(req) == 'https://pandora.prohaska.dev'
-    assert tool._resolve_base_url(req) == 'https://pandora.prohaska.dev/api/v1'
+    assert tool._request_origin(req) == 'https://example.dev'
+    assert tool._resolve_base_url(req) == 'https://example.dev/api/v1'
     headers, cookies = tool._auth(req)
-    assert headers['origin'] == 'https://pandora.prohaska.dev'
+    assert headers['origin'] == 'https://example.dev'
     assert headers['sec-fetch-site'] == 'same-origin'
     assert 'Authorization' not in headers
     assert cookies == {'token': 'test-token'}
